@@ -25,6 +25,219 @@ jobs:
         with:
           path: ~/.android/debug.keystore
           key: debug-keystore-v1
+      - name: My changes
+        run: |
+          python3 - <<'PY'
+          J='android/src-tauri/gen/android/app/src/main/java/com/ultron/phone/'
+          def sub(f,old,new):
+              s=open(f).read(); assert s.count(old)==1,(f,old,s.count(old)); open(f,'w').write(s.replace(old,new))
+          c='frontend/src/lib/commands.ts'
+          sub(c,"    return what.split(/\\s+/).length","    if (on && on[2].toLowerCase() === 'youtube') return null; // Pilot searches and taps the video\n    return what.split(/\\s+/).length")
+          sub(J+'PilotRules.kt',"\nExample. Request:","\nTo play a song or video: search, then tap the first matching result that is not an ad.\nA results list is not playing. Say done only when the video player is on screen.\n\nExample. Request:")
+          p='frontend/src/pages/UltronPage.tsx'
+          sub(p,"      const did =\n","      // Actions are done quietly; only questions are answered out loud.\n      const isQuestion = /^\\W*(?:ultron\\W+)?(?:can you )?(what|who|when|where|why|how|which|is|are|do|does|did|tell|read|explain)\\b/i.test(text);\n      const did =\n")
+          sub(p,"await playBrowser(did, runId);","if (isQuestion || (!command && !task && !routine)) await playBrowser(did, runId);")
+          sub(p,"await playBrowser(said, runId);","if (isQuestion) await playBrowser(said, runId);")
+          v=J+'VoicePlugin.kt'
+          sub(v,"t.setPitch(if (sex == male) 1f else if (male) 0.75f else 1.2f)","t.setPitch((if (sex == male) 1f else if (male) 0.75f else 1.2f) * 0.75f) // deeper")
+          sub(v,"            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)\n","            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)\n            // Wait longer before cutting a sentence off (some phones ignore this)\n            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2800L)\n            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2800L)\n")
+
+          s=J+'PilotService.kt'
+          sub(s,"        repeat(ROUNDS) {\n            show(\"Looking\"",r'''        // A new song: open fresh YouTube results, so the old search never needs clearing.
+                  val song = Regex("""\b(?:play|search(?: for)?) (.+?)(?: (?:song|video))?(?: and play(?: it| the (?:song|video))?)?(?: (?:on|in) youtube)?\W*$""", RegexOption.IGNORE_CASE)
+                      .find(request)?.groupValues?.get(1)?.replace(Regex("""^(?:(?:the|a) )?(?:(?:song|video) )?""", RegexOption.IGNORE_CASE), "")
+                  val onYouTube = request.contains("youtube", true) || rootInActiveWindow?.packageName?.toString() == "com.google.android.youtube"
+                  if (song != null && onYouTube && request.contains("play", true) && !request.contains("play store", true) &&
+                      !song.matches(Regex("""(?:the )?(?:next|previous|last|first|second|it|this|that|song|video)(?: one| song| video)?""", RegexOption.IGNORE_CASE))) {
+                      val results = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(song)}"))
+                          .setPackage("com.google.android.youtube").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                      if (runCatching { startActivity(results) }.isSuccess) {
+                          did.add("opened YouTube results for \"$song\" -> ok. Do not search or type again: tap the first matching video")
+                          SystemClock.sleep(2000)
+                      }
+                  }
+                  repeat(ROUNDS) {
+                      show("Looking"''')
+          sub(s,"            screen.items[at ?: return problem]\n","            if (at != null) screen.items[at] else (if (problem.startsWith(\"there is no\")) byWords(s.text) else null) ?: return problem\n")
+          sub(s,"    /** Taps it, after your Yes",r'''    /** A name on the screen that isn't in the list of buttons, such as a contact's: find it by its words. */
+              private fun byWords(words: String): Item? {
+                  if (words.length < 2) return null
+                  val hits = rootInActiveWindow?.findAccessibilityNodeInfosByText(words).orEmpty().filter { it.isVisibleToUser && !it.isEditable }
+                  val n = hits.firstOrNull { own(it).equals(words, true) } ?: hits.singleOrNull() ?: return null
+                  return Item(n, own(n), n.packageName?.toString() ?: "")
+              }
+
+              /** Taps it, after your Yes''')
+
+          # Always-on ears: an offline recognizer in a microphone service, so no more chime.
+          A='android/src-tauri/gen/android/app/'
+          open(J+'EarService.kt','w').write(r'''package com.ultron.phone
+
+          import android.app.*
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.media.*
+          import android.os.*
+          import android.widget.Toast
+          import java.io.File
+          import kotlin.concurrent.thread
+          import org.json.JSONObject
+          import org.vosk.Model
+          import org.vosk.Recognizer
+
+          /** Listens all the time without a chime, and passes on only what follows "Ultron". */
+          class EarService : Service() {
+              companion object {
+                  @Volatile var muted: () -> Boolean = { false }
+                  private var listener: ((String) -> Unit)? = null
+                  private var held: Pair<String, Long>? = null
+
+                  @Synchronized fun deliver(to: ((String) -> Unit)?) {
+                      listener = to
+                      val h = held ?: return
+                      if (to == null) return
+                      held = null
+                      if (SystemClock.elapsedRealtime() - h.second < 15000) { listener = null; to(h.first) }
+                  }
+
+                  @Synchronized private fun heard(command: String) {
+                      val to = listener
+                      listener = null
+                      if (to != null) to(command) else held = command to SystemClock.elapsedRealtime()
+                  }
+              }
+
+              @Volatile private var running = false
+              private val wake = Regex("""\b(ultron|ultran|altron|ultra on|ultra|all tron|all turn|alter on)\b""")
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              private fun note(text: String): Notification {
+                  val stop = PendingIntent.getService(this, 0, Intent(this, EarService::class.java).setAction("stop"), PendingIntent.FLAG_IMMUTABLE)
+                  @Suppress("DEPRECATION")
+                  val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, "ears") else Notification.Builder(this)
+                  return b.setSmallIcon(android.R.drawable.ic_btn_speak_now).setContentTitle("Ultron is listening (tap to stop)")
+                      .setContentText(text).setContentIntent(stop).setOngoing(true).setOnlyAlertOnce(true).build()
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == "stop") { running = false; stopSelf(); return START_NOT_STICKY }
+                  if (running) return START_NOT_STICKY
+                  if (Build.VERSION.SDK_INT >= 26) getSystemService(NotificationManager::class.java)
+                      .createNotificationChannel(NotificationChannel("ears", "Ultron listening", NotificationManager.IMPORTANCE_LOW))
+                  val first = note("Say: Ultron ...")
+                  if (Build.VERSION.SDK_INT >= 30) startForeground(7, first, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) else startForeground(7, first)
+                  running = true
+                  thread {
+                      try { hear() } catch (e: Throwable) {
+                          Handler(Looper.getMainLooper()).post { Toast.makeText(this, "Ultron can't listen: ${e.message}", Toast.LENGTH_LONG).show() }
+                      }
+                      running = false
+                      stopSelf()
+                  }
+                  return START_NOT_STICKY
+              }
+
+              private fun copy(from: String, to: File) {
+                  val inside = assets.list(from).orEmpty()
+                  if (inside.isEmpty()) assets.open(from).use { input -> to.outputStream().use { input.copyTo(it) } }
+                  else { to.mkdirs(); inside.forEach { copy("$from/$it", File(to, it)) } }
+              }
+
+              @Suppress("MissingPermission")
+              private fun hear() {
+                  val dir = File(filesDir, "vosk")
+                  if (!File(dir, "ready").exists()) { copy("model", dir); File(dir, "ready").createNewFile() }
+                  Model(dir.path).use { model -> Recognizer(model, 16000f).use { rec ->
+                      val size = maxOf(AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT) * 2, 12800)
+                      val mic = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, size)
+                      try {
+                          mic.startRecording()
+                          val buffer = ShortArray(3200)
+                          var said = ""
+                          var last = ""
+                          var changed = 0L
+                          var woke = 0L
+                          fun fresh() { rec.reset(); said = ""; last = ""; woke = 0L }
+                          while (running) {
+                              val n = mic.read(buffer, 0, buffer.size)
+                              if (n <= 0) continue
+                              if (muted()) { fresh(); continue }
+                              val done = rec.acceptWaveForm(buffer, n)
+                              val piece = JSONObject(if (done) rec.result else rec.partialResult).optString(if (done) "text" else "partial")
+                              val all = "$said $piece".trim()
+                              if (done) said = all
+                              val now = SystemClock.elapsedRealtime()
+                              if (all != last) { last = all; changed = now }
+                              if (all.isEmpty()) continue
+                              val call = wake.find(all)
+                              if (call != null && woke == 0L) woke = now
+                              val quiet = now - changed >= 2800
+                              val command = call?.let { all.substring(it.range.last + 1).trim() } ?: ""
+                              if (command.isNotEmpty() && (quiet || now - woke >= 12000)) {
+                                  getSystemService(NotificationManager::class.java).notify(7, note("Heard: $all"))
+                                  heard("Ultron, $command")
+                                  fresh()
+                              } else if (quiet && (call == null || now - woke >= 8000)) {
+                                  getSystemService(NotificationManager::class.java).notify(7, note("Heard: $all"))
+                                  fresh()
+                              }
+                          }
+                      } finally {
+                          mic.release()
+                      }
+                  } }
+              }
+
+              override fun onDestroy() {
+                  running = false
+                  super.onDestroy()
+              }
+          }
+          ''')
+
+          v=J+'VoicePlugin.kt'
+          s=open(v).read()
+          a=s.index("    private fun startListening(invoke: Invoke) {"); b=s.index("    /** Resolve a waiting listen once")
+          s=s[:a]+'''    private fun startListening(invoke: Invoke) {
+                  activity.runOnUiThread {
+                      if (pending != null) answer(pending, "")
+                      pending = invoke
+                      try {
+                          val ears = Intent(activity, EarService::class.java)
+                          if (android.os.Build.VERSION.SDK_INT >= 26) activity.startForegroundService(ears) else activity.startService(ears)
+                          EarService.deliver { text -> activity.runOnUiThread { answer(invoke, text) } }
+                      } catch (e: Exception) {
+                          pending = null
+                          invoke.reject("Listening couldn't start: ${e.message}")
+                      }
+                  }
+              }
+
+          '''+s[b:]
+          open(v,'w').write(s)
+          sub(v,"    override fun load(webView: WebView) {\n","    override fun load(webView: WebView) {\n        EarService.muted = { speaking.isNotEmpty() } // don't hear its own voice\n")
+          sub(v,"            recognizer?.cancel()\n            answer(pending, \"\")","            EarService.deliver(null)\n            answer(pending, \"\")")
+          sub(v,"        recognizer?.destroy()\n        tts?.shutdown()","        activity.stopService(Intent(activity, EarService::class.java))\n        tts?.shutdown()")
+
+          m=A+'src/main/AndroidManifest.xml'
+          sub(m,'<uses-permission android:name="android.permission.RECORD_AUDIO" />','<uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />')
+          sub(m,"        <!-- Pilot: off until",'        <service android:name=".EarService" android:exported="false" android:foregroundServiceType="microphone" />\n\n        <!-- Pilot: off until')
+          sub(A+'build.gradle.kts','    testImplementation("junit:junit:4.13.2")\n','    testImplementation("junit:junit:4.13.2")\n    implementation("com.alphacephei:vosk-android:0.3.47@aar")\n    implementation("net.java.dev.jna:jna:5.13.0@aar")\n')
+
+          # Speak only for questions and failures.
+          sub(p,"      const did =\n","      const failed = (t: string) => /\\b(couldn.t|could not|can.t|cannot|didn.t|isn.t|no app|nothing|stopped|failed|sorry|please|not)\\b/i.test(t);\n      const did =\n")
+          sub(p,"if (isQuestion || (!command && !task && !routine)) await","if (isQuestion || failed(did) || (!command && !task && !routine)) await")
+          sub(p,"if (isQuestion) await playBrowser(said, runId);","if (isQuestion || failed(said)) await playBrowser(said, runId);")
+          sub(p,"      let said = raw.trim();\n","      let said = raw.trim();\n      if (!settingsRef.current.wakeWord) said = said.replace(/^ultron[,.]?\\s*/i, '');\n")
+          sub(J+'PilotRules.kt',"\nTo play a song or video:","\nIf you can't finish, the done summary must start with \"I couldn't\".\nTo play a song or video:")
+          PY
+      - name: Offline speech model
+        run: |
+          curl -fL --retry 3 -o /tmp/m.zip https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip
+          unzip -q /tmp/m.zip -d /tmp/m
+          mkdir -p android/src-tauri/gen/android/app/src/main/assets
+          mv /tmp/m/vosk-model-small-en-in-0.4 android/src-tauri/gen/android/app/src/main/assets/model
       - name: Web interface
         working-directory: frontend
         run: |
