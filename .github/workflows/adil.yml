@@ -231,7 +231,7 @@ jobs:
           ''')
           sub(u,'        <div className="jv-core-wrap">\n','''        <div className="jv-core-wrap">
                     {onNativePhone() && (
-                      <div style={{ position: 'absolute', top: 0, left: 0, right: 0, textAlign: 'center', zIndex: 5 }}>
+                      <div style={{ position: 'relative', zIndex: 20, textAlign: 'center', width: '100%', flexShrink: 0 }}>
                         <button type="button" style={{ padding: '6px 16px', border: '1px solid currentColor', borderRadius: 20 }}
                           onClick={() => {
                             const on = !settings.wakeWord;
