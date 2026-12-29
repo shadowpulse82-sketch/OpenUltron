@@ -3,27 +3,29 @@ import type React from 'react';
 import { useNavigate } from 'react-router';
 import { ChevronDown, Crosshair, Eye, History, LayoutGrid, Mic, MicOff, Send, Settings2, Square, X } from 'lucide-react';
 import { authHeaders, fetchUltronDiagnostics, synthesizeSpeech, transcribeAudio } from '../lib/api';
-import { cameraCommand, checkLink, fetchHistory, hub, isSynced, listenOnce, loadLink, logTurn, LOOK_SAID, askedLook, lookCommand, onPhone, saveLink, shownLook, speakNative, stopNative, type Cam, type PhoneLink } from '../lib/phone';
+import { cameraCommand, checkLink, fetchHistory, hub, hudListening, isSynced, listenOnce, loadLink, logTurn, LOOK_SAID, askedLook, lookCommand, onNativePhone, onPhone, onWebPhone, saveLink, setupLink, shownLook, speakNative, stopNative, type Cam, type PhoneLink } from '../lib/phone';
 import { drawSphere, fire, makeMesh } from '../lib/neuralSphere';
-import { isHindi, replyIn } from '../lib/language';
+import { awake, giveUp, playOut } from '../lib/awake';
+import { isHindi, replyIn, replyLanguage } from '../lib/language';
 import { isBargeIn, isPastEcho, shouldBargeIn, STOP_WORDS } from '../lib/echo';
 import { afterReply, backoff, BANNER, isDown, type Refusal } from '../lib/refusal';
 import { checkNoAudio, checkOwnerPcm, ignoredNote, isIgnoredNote, type Verdict } from '../lib/voiceCheck';
-import { monthStats } from '../lib/supportStats';
+import { SupportBill } from '../components/SupportBill';
+import { billDue, billShown, loadBill, type Bill } from '../lib/supportStats';
 import { finishedPauseMs, firstClause, oneAtATime, onlyEnglish, ringSlice, soundsFinished, sttLanguage, toWav16k, type Ring } from '../lib/utterance';
 import { shouldAutoStartMic, transcriptStandbyHint } from '../lib/handsFree';
 import { useSupporter } from '../lib/early';
 import { checkKey, saveKey } from '../lib/license';
 import { NeuralOrb } from '../lib/neuralOrb';
 import { UltronTour, VOICE } from '../components/UltronTour';
-import { PhoneHud, useBack, type Sheet } from '../components/PhoneHud';
+import { PhoneHud, PilotAbout, PilotButton, useBack, type PilotCard, type Sheet } from '../components/PhoneHud';
 import { notesSeen, unseenNotes, type Notes } from '../lib/releaseNotes';
 import { PhoneSettings, pageBefore, WhatsNew, type SettingsPage } from '../components/PhoneSettings';
 import { UpdateSheet, useUpdate } from '../components/PhoneUpdate';
 import { LinkQr, PhoneScan } from '../components/PhoneLink';
 import { PhoneSetup, type SetupStep } from '../components/PhoneSetup';
 import { Tip } from '../components/Tip';
-import { answer, cloudNames, errorText, forgetPcKeys, gemmaState, pcKeys, routes as phoneRoutes, saveQr, warmGemma, why } from '../lib/brain';
+import { answer, cloudNames, errorText, forgetPcKeys, gemmaState, openKeyPage, pcKeys, routes as phoneRoutes, warmGemma, why } from '../lib/brain';
 import { hydrateVault } from '../lib/vault';
 import { parseCommand, runCommand } from '../lib/commands';
 import { routineCommand } from '../lib/routines';
@@ -45,10 +47,7 @@ import type { ErrorReportInput } from '../lib/errorReport';
  */
 
 const REPO = 'github.com/codeWithNitish01/OpenUltron';
-// Tips: UPI in India, USDT (ERC-20) everywhere else. No link that opens a UPI app: PhonePe declines payments to a person that start from one.
-const UPI = 'openultron@ybl';
-const USDT = '0x0FCC9898c5b9a3AC2961a05bAcd983405F3Bc584';
-const CUPS = ['coffee', 'chai', 'tea', 'café', 'Kaffee', 'té', 'चाय']; // one cup, every language
+const INSTAGRAM = 'mrashwathama';
 
 type Phase = 'idle' | 'listening' | 'thinking' | 'speaking';
 type Look = 'orb' | 'humanoid';
@@ -82,7 +81,7 @@ const isMaleVoice = (id: string) => id[1] === 'm';
 export type Settings = {
   accent: Accent;
   ears: 'browser' | 'whisper'; // browser = Edge/Chrome cloud recognition, live + fast
-  lang: 'en-IN' | 'en-GB' | 'en-US' | 'hi-IN' | 'pt-BR';
+  lang: 'en-IN' | 'en-GB' | 'en-US' | 'hi-IN' | 'pt-BR' | 'es-ES' | 'it-IT';
   engine: 'ultron' | 'browser' | 'kokoro';
   browserVoice: string; // '' = best British voice available
   kokoroVoice: string;
@@ -151,6 +150,9 @@ async function isOwnerVoice(ring: Ring, from: number, to: number): Promise<Verdi
   return checkOwnerPcm(pcm, ring.rate);
 }
 
+/** Linux's WebKitGTK window and Android's WebView have no speechSynthesis. */
+const HAS_BROWSER_VOICE = typeof speechSynthesis !== 'undefined';
+
 function loadSettings(): Settings {
   try {
     const saved = JSON.parse(localStorage.getItem('ultron.settings') || '{}');
@@ -160,6 +162,7 @@ function loadSettings(): Settings {
     if (saved.orb !== 'neural' && saved.orb !== 'classic') delete saved.orb;
     // Phone, once: everyone starts with the neural orb, then chooses their own default in Settings.
     if (onPhone() && !saved.look) Object.assign(saved, { look: 'orb', orb: 'neural' });
+    if (!HAS_BROWSER_VOICE && !onNativePhone() && saved.engine === 'browser') saved.engine = 'ultron'; // it would be silent
     return { ...DEFAULTS, ...saved };
   } catch {
     return DEFAULTS;
@@ -172,19 +175,12 @@ function systemPrompt(s: Settings, brief = false): string {
     s.replyStyle === 'short'
       ? 'Reply in one to three short spoken sentences.'
       : 'Reply thoroughly but conversationally, in short spoken sentences.';
-  const language =
-    s.lang === 'pt-BR'
-      ? 'Always reply in Brazilian Portuguese, whatever language the request is in. Address the user as "senhor".'
-      : s.lang === 'hi-IN'
-      ? 'Reply in simple spoken Hindi written in Devanagari script (keep English tech words in Latin letters).'
-      : // Hindi in Latin letters ("haan sir") goes to the English voice and comes out mangled.
-        'Reply in English. If the user speaks Hindi or Hinglish, reply in simple Hindi written in Devanagari script ' +
-        '(keep English tech words in Latin letters). Never write Hindi words in Latin letters: the voice cannot say them.';
+  const language = replyLanguage(s.lang, brief);
   if (brief)
     return (
       'You are Ultron, a calm, precise personal AI assistant speaking out loud. ' +
       'Asked who you are or who made you, say exactly: I am Ultron, an Artificial Intelligence created by your creator. Never call yourself Gemma. ' +
-      `${s.lang === 'hi-IN' ? language : 'Reply in English, or in Devanagari if the user speaks Hindi.'} ${length} No markdown, lists or emoji. ` +
+      `${language} ${length} No markdown, lists or emoji. ` +
       (s.callMe ? `Call the user "${s.callMe}" sometimes. ` : '') +
       `It is ${new Date().toLocaleString()}.`
     );
@@ -269,6 +265,7 @@ async function ultronSpeech(text: string, signal?: AbortSignal): Promise<Blob> {
 }
 
 function pickBrowserVoice(name: string): SpeechSynthesisVoice | undefined {
+  if (!HAS_BROWSER_VOICE) return undefined;
   const voices = speechSynthesis.getVoices();
   if (name) return voices.find((v) => v.name === name);
   // Edge ships natural neural voices; prefer a British male, then any en-GB.
@@ -286,8 +283,10 @@ export function UltronPage() {
   const [settings, setSettings] = useState<Settings>(loadSettings);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
-  const [showSettings, setShowSettings] = useState(false);
-  const [settingsPage, setSettingsPage] = useState<SettingsPage>('menu'); // phone
+  // Web app without a key yet: open where the key goes.
+  const [unpaired] = useState(() => onWebPhone() && !loadLink().key);
+  const [showSettings, setShowSettings] = useState(unpaired);
+  const [settingsPage, setSettingsPage] = useState<SettingsPage>(unpaired ? 'pc' : 'menu'); // phone
   // First run: the setup tour (step VOICE records the owner's voice). null = closed.
   const [tour, setTour] = useState<number | null>(() =>
     // The tour is about the PC (and records your voice in the browser): not on the phone.
@@ -296,26 +295,17 @@ export function UltronPage() {
   const tourRef = useRef(tour);
   // Phone, first run: choose what answers. Asked again only when nothing can.
   const [setup, setSetup] = useState<SetupStep | null>(() =>
-    onPhone() && !localStorage.getItem('ultron.setup') && !loadLink().address && !cloudNames(loadLink()).length ? 'start' : null,
+    onNativePhone() && !localStorage.getItem('ultron.setup') && !loadLink().address && !cloudNames(loadLink()).length ? 'start' : null,
   );
   const [local, setLocal] = useState(false); // Gemma, on this phone, is answering
   const closeSetup = () => (localStorage.setItem('ultron.setup', '1'), setSetup(null));
-  // A thank-you note each time Ultron starts (a new window); one click closes it.
-  const [upiSaid, setUpiSaid] = useState('');
-  const [support, setSupport] = useState(() => !onPhone() && !sessionStorage.getItem('ultron.support'));
-  const closeSupport = () => (sessionStorage.setItem('ultron.support', '1'), setSupport(false));
-  const [month, setMonth] = useState({ done: 0, days: 0 });
-  const [cup, setCup] = useState(0);
+  // Your month as a bill of zero, with room for a tip. On the PC it shows itself at times (billDue); a phone only shows it when asked.
+  const [support, setSupport] = useState<Bill | null>(null);
+  const openSupport = () => void loadBill().then(setSupport);
   useEffect(() => {
-    if (!support) return;
-    // ponytail: the newest 500 actions (the route's cap); a heavy user's days count only those
-    fetch(hub() + '/v1/ultron/actions?limit=500', { headers: authHeaders() })
-      .then((r) => (r.ok ? r.json() : { actions: [] }))
-      .then((d) => setMonth(monthStats(d.actions)))
-      .catch(() => undefined);
-    const id = window.setInterval(() => setCup((c) => c + 1), 1600);
-    return () => clearInterval(id);
-  }, [support]);
+    if (!onPhone()) void loadBill().then((b) => billDue(b) && setSupport(b));
+  }, []);
+  const closeSupport = () => (billShown(), setSupport(null));
   const voiceSetupSeen = useRef(-1); // -1: not polled yet
   // Vision mode: the webcam fills the screen and each question carries one frame.
   const [vision, setVision] = useState(false);
@@ -325,7 +315,7 @@ export function UltronPage() {
   const [flying, setFlying] = useState(false);
   const flyingRef = useRef(flying);
   flyingRef.current = flying;
-  const [pilotCard, setPilotCard] = useState<'old' | 'off' | 'ready' | null>(null);
+  const [pilotCard, setPilotCard] = useState<PilotCard | null>(null); // the tip banner at every tap on Pilot, with Pilot's own button under it
   useEffect(() => (pilotCard === 'off' ? whenPilotReady(() => setPilotCard('ready')) : undefined), [pilotCard]);
   const tapPilot = () => (flyingRef.current ? setFlying(false) : void pilotState().then(setPilotCard));
   const togglePilot = () =>
@@ -409,6 +399,7 @@ export function UltronPage() {
     const fresh = Number(localStorage.getItem(FRESH_KEY) || 0); // "new conversation"
     if (!historyRef.current.length)
       historyRef.current = past.filter((e) => e.ts > fresh).slice(-10).map((e) => ({ role: e.role === 'ultron' ? 'assistant' : 'user', content: e.text }));
+    return ok;
   }, []);
   useEffect(() => {
     let dead = false;
@@ -423,10 +414,20 @@ export function UltronPage() {
       return () => {
         dead = true;
       };
-    const id = setInterval(() => void checkLink().then((ok) => setLinkState(ok ? 'synced' : 'standalone')), 15000);
+    const check = () => void checkLink().then((ok) => setLinkState(ok ? 'synced' : 'standalone'));
+    const id = setInterval(check, 15000);
+    // Web app: timers stand still while the phone is locked, and an iPhone takes the microphone away.
+    const back = () => {
+      if (document.hidden || !onWebPhone()) return;
+      check();
+      void ctxRef.current?.resume().catch(() => undefined);
+      if (streamRef.current?.getTracks().every((t) => t.readyState === 'ended')) stopMicRef.current();
+    };
+    document.addEventListener('visibilitychange', back);
     return () => {
       dead = true;
       clearInterval(id);
+      document.removeEventListener('visibilitychange', back);
     };
   }, [relink]);
   const [draft, setDraft] = useState('');
@@ -606,6 +607,7 @@ export function UltronPage() {
   const streamRef = useRef<MediaStream | null>(null);
   const phoneEarsRef = useRef(false); // Android: mic on (the phone's own recognizer)
   const resumeRef = useRef<() => void>(() => {});
+  const stopMicRef = useRef<() => void>(() => {});
   const micAnalyserRef = useRef<AnalyserNode | null>(null);
   const pcmRef = useRef<Ring | null>(null); // the last seconds of mic audio
   const outAnalyserRef = useRef<AnalyserNode | null>(null);
@@ -929,7 +931,7 @@ export function UltronPage() {
 
   /** Back to listening if the mic is live, else standby. */
   const resume = useCallback(() => {
-    if (onPhone()) {
+    if (onNativePhone()) {
       // Android: the phone's recognizer, one sentence at a time, while the mic is on.
       if (!phoneEarsRef.current) return go('idle');
       go('listening');
@@ -954,7 +956,9 @@ export function UltronPage() {
     }
     if (!streamRef.current) return go('idle');
     go('listening');
-    if (settingsRef.current.ears === 'whisper' || !startRecognition()) startEars();
+    // A phone's browser can't recognize speech while this page also holds the microphone
+    // (and an iPhone's home screen has no recognition at all): the PC writes it down.
+    if (settingsRef.current.ears === 'whisper' || onWebPhone() || !startRecognition()) startEars();
   }, [go, startRecognition, startEars]);
   resumeRef.current = resume;
 
@@ -970,15 +974,12 @@ export function UltronPage() {
     }
     const buf = await ctx.decodeAudioData(await blob.arrayBuffer());
     if (runId !== runIdRef.current) return;
-    await new Promise<void>((resolve) => {
-      const src = ctx.createBufferSource();
-      src.buffer = buf;
-      src.connect(outAnalyserRef.current!);
-      src.onended = () => resolve();
-      sourceRef.current = src;
-      src.start();
-    });
-    sourceRef.current = null;
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(outAnalyserRef.current!);
+    sourceRef.current = src;
+    await playOut(ctx, src);
+    if (sourceRef.current === src) sourceRef.current = null;
   }, []);
 
   const playBrowser = useCallback(
@@ -989,13 +990,21 @@ export function UltronPage() {
         // Hindi needs a Hindi voice: an English one mangles it
         const hindi = isHindi(text);
         // Android's WebView has no speechSynthesis: the phone's own voice instead.
-        if (onPhone()) return void speakNative(text, hindi ? 'hi-IN' : s.lang, isMaleVoice(s.kokoroVoice), s.rate).catch(() => undefined).then(resolve);
+        if (onNativePhone()) return void speakNative(text, hindi ? 'hi-IN' : s.lang, isMaleVoice(s.kokoroVoice), s.rate).catch(() => undefined).then(resolve);
+        if (!HAS_BROWSER_VOICE) return resolve(); // the reply is still on screen
         const u = new SpeechSynthesisUtterance(text);
         const v = hindi ? speechSynthesis.getVoices().find((x) => x.lang === 'hi-IN') : pickBrowserVoice(s.browserVoice);
         if (v) u.voice = v;
         if (hindi) u.lang = 'hi-IN';
         u.rate = s.rate;
         u.onend = u.onerror = () => resolve();
+        if (onWebPhone()) {
+          // An iPhone can refuse to speak outside a tap without saying so: move on, the text is on screen.
+          const stop = giveUp(() => started, () => (speechSynthesis.cancel(), resolve()), 5);
+          let started = false;
+          u.onstart = () => void (started = true);
+          u.onend = u.onerror = () => (stop(), resolve());
+        }
         speechSynthesis.speak(u);
       }),
     [],
@@ -1013,8 +1022,8 @@ export function UltronPage() {
     setLog((l) =>
       l.length && l[l.length - 1].role === 'ultron' && !l[l.length - 1].text ? l.slice(0, -1) : l,
     );
-    if (onPhone()) stopNative();
-    else speechSynthesis.cancel();
+    if (onNativePhone()) stopNative();
+    else if (HAS_BROWSER_VOICE) speechSynthesis.cancel();
     try {
       sourceRef.current?.stop();
     } catch {
@@ -1046,14 +1055,14 @@ export function UltronPage() {
         abortRef.current = null;
         return resume();
       }
-      if (onPhone() && /^\W*(start |open |turn on )?pilot( mode)?( on)?\W*$/i.test(text)) {
+      if (onNativePhone() && /^\W*(start |open |turn on )?pilot( mode)?( on)?\W*$/i.test(text)) {
         if (!flyingRef.current) tapPilot();
         abortRef.current = null;
         return go('idle');
       }
       // A task you taught comes first: its name may read like a command ("open YouTube and…").
-      const known = onPhone() ? await lessons() : [];
-      const task = onPhone() ? parseTask(text, known.map((l) => l.name)) : null;
+      const known = onNativePhone() ? await lessons() : [];
+      const task = onNativePhone() ? parseTask(text, known.map((l) => l.name)) : null;
       if (task && (task.do === 'learn' || task.do === 'replay')) {
         const state = await pilotState();
         if (state !== 'ready') {
@@ -1062,15 +1071,15 @@ export function UltronPage() {
           return go('idle');
         }
       }
-      const newLook = onPhone() && !task ? lookCommand(text) : null;
+      const newLook = onNativePhone() && !task ? lookCommand(text) : null;
       if (newLook) setLook(newLook);
-      const routine = onPhone() && !task && !newLook ? await routineCommand(text, () => runId === runIdRef.current) : null;
-      const command = onPhone() && !task && !newLook && !routine ? parseCommand(text, isSynced()) : null;
+      const routine = onNativePhone() && !task && !newLook ? await routineCommand(text, () => runId === runIdRef.current) : null;
+      const command = onNativePhone() && !task && !newLook && !routine ? parseCommand(text, isSynced()) : null;
       const did =
         (task && (await runTask(task, known, abort.signal))) ||
         (newLook && LOOK_SAID[newLook]) ||
         routine ||
-        (onPhone() && !isSynced() && memoryCommand(text)) ||
+        (onNativePhone() && !isSynced() && memoryCommand(text)) ||
         (command && (await runCommand(command)));
       if (runId !== runIdRef.current) return;
       if (did) {
@@ -1088,6 +1097,11 @@ export function UltronPage() {
         go('speaking');
         await playBrowser(said, runId);
         if (runId !== runIdRef.current) return;
+        abortRef.current = null;
+        return resume();
+      }
+      if (onWebPhone() && !isSynced() && !(await relink())) {
+        say({ role: 'system', text: loadLink().key ? 'Your PC isn’t answering. Check that it is on, Ultron is running, and Tailscale is connected on both.' : 'Link your PC first: Settings, Your PC.' });
         abortRef.current = null;
         return resume();
       }
@@ -1113,7 +1127,7 @@ export function UltronPage() {
         { role: 'assistant', content: `I am Ultron, ${s.callMe || 'sir'}, an Artificial Intelligence created by your creator.` },
       ];
       // Away from the PC the phone looks things up itself; linked, the PC's brain does.
-      const looked = onPhone() && !isSynced() ? (visionRef.current ? '' : HANDS_NOTE) + memoryNote() + (await facts(text, abort.signal)) : '';
+      const looked = onNativePhone() && !isSynced() ? (visionRef.current ? '' : HANDS_NOTE) + memoryNote() + (await facts(text, abort.signal)) : '';
       if (runId !== runIdRef.current) return;
       const language = replyIn(text, s.lang);
       const messages = [{ role: 'system', content: systemPrompt(s) + looked + language }, ...persona, ...historyRef.current.slice(-HISTORY_LIMIT)];
@@ -1151,7 +1165,7 @@ export function UltronPage() {
       }
       if (!image && onPhone() && visionRef.current) {
         // No permission, or another app holds the camera: say so, or the AI answers without a picture.
-        const blind = 'My camera shows me nothing. Allow the camera for Ultron in Android’s settings, or close it and open it again.';
+        const blind = onWebPhone() ? 'My camera shows me nothing. Allow the camera for this page, or close it and open it again.' : 'My camera shows me nothing. Allow the camera for Ultron in Android’s settings, or close it and open it again.';
         historyRef.current.pop(); // nobody answered this question
         say({ role: 'ultron', text: blind });
         go('speaking');
@@ -1194,8 +1208,8 @@ export function UltronPage() {
       const feed = (delta: string) => {
         full += delta;
         pending += delta;
-        if (onPhone() && recitesHands(full)) full = pending = HANDS_SAID; // before askedLook: the note names both looks
-        const to = onPhone() ? askedLook(full) : null; // the AI understood a wish for another look
+        if (onNativePhone() && recitesHands(full)) full = pending = HANDS_SAID; // before askedLook: the note names both looks
+        const to = onNativePhone() ? askedLook(full) : null; // the AI understood a wish for another look
         if (to) {
           setLook(to);
           full = pending = LOOK_SAID[to];
@@ -1218,6 +1232,11 @@ export function UltronPage() {
       // The brain adds live data, Gmail, PC control, memory and reminders,
       // streamed so speech starts on the first sentence. If it fails before
       // answering, we fall back to plain streaming chat below.
+      // emptyResponse: the brain finished without a word and without an error. That
+      // means it heard Ultron's own voice and dropped it on purpose: no fallbacks.
+      let emptyResponse = false;
+      let brainReportedError = false;
+      let lastError = '';
       if (s.model !== LOCAL_MODEL && isSynced()) {
         try {
           const r = await fetch(hub() + '/v1/ultron/reply/stream', {
@@ -1248,6 +1267,7 @@ export function UltronPage() {
                 visionMini.current?.();
             }
             else if (ev.type === 'error') {
+              brainReportedError = true;
               orbBeat('errorAt');
               const detail: BrainErrorDetail | undefined = ev.detail;
               setErrorReport({
@@ -1276,6 +1296,7 @@ export function UltronPage() {
             events.forEach(onEvent);
             if (chunk) feed(chunk);
           }
+          emptyResponse = !full && !brainReportedError;
         } catch {
           if (runId !== runIdRef.current) return;
         } finally {
@@ -1283,13 +1304,14 @@ export function UltronPage() {
           pollRef.current?.(); // "vision mode" and similar commands show at once
         }
       }
-      for (const [url, req, headers] of full ? [] : routes) {
+      for (const [url, req, headers] of full || emptyResponse ? [] : routes) {
         try {
           for await (const { delta } of streamTokens(url, req, abort.signal, headers)) feed(delta);
           break;
         } catch (e) {
           if (runId !== runIdRef.current) return;
           if (full) break; // never splice a reply from two models
+          lastError = (e as Error).message;
           // Insert the notice above the (still empty) reply line that deltas fill.
           const note: Line = { role: 'system', text: `Cloud unavailable, using local model (${(e as Error).message}).` };
           setLog((l) => [...l.slice(0, -1), note, l[l.length - 1]]);
@@ -1318,12 +1340,20 @@ export function UltronPage() {
       if (alone.length && !full)
         setLog((l) => [...l.slice(0, -1), { role: 'system', text: [...new Set(reasons)].join(' ') }, l[l.length - 1]]);
       if (!full && runId === runIdRef.current) {
-        // An empty answer means the server heard Ultron's own voice (from this or the
-        // desktop app) and dropped it: take the misheard line back out, quietly.
-        // (Real failures never come back empty: they say sorry or use the local model.)
         historyRef.current.pop();
         if (!isSynced()) setLog((l) => l.slice(0, -1)); // standalone: keep the note saying why
-        else setLog((l) => [...l.slice(0, -2), { role: 'system', text: `Ignored “${text}” (my own voice).` }]);
+        else if (emptyResponse) {
+          // The server heard Ultron's own voice (from this or the desktop app) and
+          // dropped it: take the misheard line back out, quietly.
+          setLog((l) => [...l.slice(0, -2), { role: 'system', text: `Ignored “${text}” (my own voice).` }]);
+        } else {
+          // Nothing answered: say so plainly instead of blaming an echo.
+          const reason = lastError ? ` (${lastError})` : '';
+          setLog((l) => [
+            ...l.slice(0, -1),
+            { role: 'system', text: `No answer: the brain and its backups all failed${reason}. See desktop-services.log.` },
+          ]);
+        }
       }
       speak(pending);
       await playing;
@@ -1340,7 +1370,7 @@ export function UltronPage() {
       abortRef.current = null;
       resume();
     },
-    [go, orbBeat, playBrowser, playKokoro, resume, say],
+    [go, orbBeat, playBrowser, playKokoro, relink, resume, say],
   );
 
   /** Speak a server event (fired reminder, morning brief) without asking the model. */
@@ -1373,7 +1403,7 @@ export function UltronPage() {
   useEffect(() => {
     const tick = () => {
       // While the setup records your voice the desktop app must not answer it either.
-      const listening = streamRef.current || tourRef.current !== null ? 1 : 0;
+      const listening = hudListening(!!streamRef.current || tourRef.current !== null);
       fetch(`${hub()}/v1/ultron/events?client=hud&listening=${listening}`, { headers: authHeaders() })
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => {
@@ -1464,14 +1494,23 @@ export function UltronPage() {
   }, [go, handleHeard, orbBeat, resume, say, stopEars, transcribe]);
 
   // ---------------------------------------------------------------- session
+  /** Call this inside a tap: later, an iPhone refuses to make sound. */
+  const wakeSound = useCallback(() => {
+    const ctx = ctxRef.current ?? new AudioContext();
+    ctxRef.current = ctx;
+    void ctx.resume().catch(() => undefined);
+    return ctx;
+  }, []);
+
   const startMic = useCallback(async () => {
     try {
+      const old = wakeSound();
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
-      const ctx = ctxRef.current ?? new AudioContext();
+      const ctx = await awake(old);
+      if (ctx !== old) outAnalyserRef.current = null; // it belonged to the old one
       ctxRef.current = ctx;
-      await ctx.resume().catch(() => undefined); // created suspended in some browsers
       const mic = ctx.createAnalyser();
       mic.fftSize = 1024;
       const src = ctx.createMediaStreamSource(stream);
@@ -1509,7 +1548,7 @@ export function UltronPage() {
       orbBeat('errorAt');
       say({ role: 'system', text: `Microphone unavailable: ${(e as Error).message}` });
     }
-  }, [orbBeat, resume, say]);
+  }, [orbBeat, resume, say, wakeSound]);
 
   const stopMic = useCallback(() => {
     stopEars();
@@ -1520,6 +1559,7 @@ export function UltronPage() {
     micAnalyserRef.current = null;
     if (phaseRef.current === 'listening') go('idle');
   }, [go, stopEars]);
+  stopMicRef.current = stopMic;
 
   const shutdown = useCallback(() => {
     interrupt();
@@ -1536,7 +1576,7 @@ export function UltronPage() {
     if (p === 'thinking' || p === 'speaking') {
       interrupt();
       resume();
-    } else if (onPhone()) {
+    } else if (onNativePhone()) {
       phoneEarsRef.current = !phoneEarsRef.current;
       if (!phoneEarsRef.current) stopNative();
       resume();
@@ -1547,6 +1587,7 @@ export function UltronPage() {
   const ask = (t: string) => {
     interrupt();
     stopEars();
+    if (onWebPhone()) wakeSound(); // a typed question may be the first tap: its answer needs sound too
     void respond(t);
   };
   const sendTyped = (e: React.FormEvent) => {
@@ -1564,7 +1605,7 @@ export function UltronPage() {
   };
   // Gemma takes a while to load: start that now if it is the one that will answer.
   useEffect(() => {
-    if (link !== 'standalone' || setup) return;
+    if (link !== 'standalone' || setup || !onNativePhone()) return;
     const warm = () => void warmGemma(loadLink());
     warm();
     window.addEventListener('offline', warm);
@@ -1579,7 +1620,7 @@ export function UltronPage() {
   const showNews = !!news && quiet && !updates.open;
   const closeNews = () => (notesSeen(updates.mine), setNews(null));
   const goSettings = (page: SettingsPage | null) => (page ? setSettingsPage(page) : setShowSettings(false));
-  useBack(onPhone() && (updates.open || showNews || !!pilotCard || support || vision || !!sheet || showSettings || scan || !!setup), () =>
+  useBack(onPhone() && (updates.open || showNews || !!pilotCard || !!support || vision || !!sheet || showSettings || scan || !!setup), () =>
     updates.open ? updates.close() : showNews ? closeNews() : support ? closeSupport() : pilotCard ? setPilotCard(null) : scan ? setScan(false) : setup === 'start' ? closeSetup() : setup ? setSetup('start') : showSettings ? goSettings(pageBefore(settingsPage)) : sheet ? setSheet(null) : setVision(false),
   );
 
@@ -1658,7 +1699,7 @@ export function UltronPage() {
 
   useEffect(() => {
     const id = setInterval(() => setNow(new Date()), 1000);
-    if (typeof speechSynthesis === 'undefined') return () => clearInterval(id); // Android WebView
+    if (!HAS_BROWSER_VOICE) return () => clearInterval(id);
     const loadVoices = () => setVoices(speechSynthesis.getVoices());
     loadVoices();
     speechSynthesis.addEventListener('voiceschanged', loadVoices);
@@ -1868,13 +1909,7 @@ export function UltronPage() {
           look={look}
           vision={vision}
           pilot={flying}
-          pilotCard={pilotCard}
           onPilot={tapPilot}
-          onPilotCard={(next) => {
-            setPilotCard(null);
-            if (next === 'start') setFlying(true);
-            if (next === 'coffee') setSupport(true);
-          }}
           draft={draft}
           sheet={sheet}
           onSheet={setSheet}
@@ -2302,82 +2337,29 @@ export function UltronPage() {
       )}
 
       {tour !== null && <UltronTour key={tour} start={tour} onClose={closeTour} />}
+      {pilotCard && (
+        <SupportBill
+          bill={{ rows: [], total: 0 }}
+          title="Pilot is a premium feature. You get it free."
+          onClose={() => setPilotCard(null)}
+          foot={<PilotButton state={pilotCard} onStart={() => (setPilotCard(null), setFlying(true))} />}
+        >
+          <a className="jv-reset" href={`https://${REPO}`} target="_blank" rel="noopener noreferrer">
+            ⭐ Star on GitHub
+          </a>
+          <PilotAbout state={pilotCard} onRun={(task) => (setPilotCard(null), ask(task))} />
+        </SupportBill>
+      )}
       {support && tour === null && (
-        <div className="jv-scrim jv-tour-scrim" onClick={closeSupport}>
-          <section className="jv-panel jv-support" role="dialog" aria-label="Support Ultron" onClick={(e) => e.stopPropagation()}>
-            <header className="jv-support-top">
-              <small>{month.done ? 'ULTRON // YOUR MONTH, WRAPPED' : 'ULTRON // HELLO, HUMAN'}</small>
-              <button className="jv-icon" onClick={closeSupport} aria-label="Close" autoFocus>
-                <X size={18} />
-              </button>
-            </header>
-            {month.done > 0 && (
-              <div className="jv-wrapped">
-                <div>
-                  <big>{month.done >= 500 ? '500+' : month.done}</big>
-                  <small>things I did for you</small>
-                </div>
-                <div>
-                  <big>{month.days}</big>
-                  <small>{month.days === 1 ? 'day' : 'days'} we worked together</small>
-                </div>
-                <div>
-                  <big>0</big>
-                  <small>ads, trackers or paywalls</small>
-                </div>
-              </div>
-            )}
-            <h2 className="jv-punch">
-              {month.done ? "If I've been useful, is that worth one " : 'Free, private, no ads. If you like me, buy my human a '}
-              <span className="jv-cuppa" key={cup}>
-                {CUPS[cup % CUPS.length]}
-              </span>
-              ? ☕
-            </h2>
-            <div className="jv-support-cards">
-              <article>
-                <small>Free</small>
-                <h3>⭐ Star on GitHub</h3>
-                <p>Costs nothing. Helps others find me.</p>
-                <a className="jv-reset jv-go" href={`https://${REPO}`} target="_blank" rel="noopener noreferrer">
-                  Give a star
-                </a>
-              </article>
-              <article>
-                <small>From India · UPI</small>
-                <h3>A chai or coffee ☕</h3>
-                <img src="/support/upi.png" alt="UPI QR code" />
-                <p role="status">{upiSaid || (onPhone() ? 'On this phone: save the QR code, then pick it from the gallery in your UPI app. Or pay to the ID.' : 'Scan with any UPI app')}</p>
-                {onPhone() && (
-                  <button className="jv-reset jv-go" onClick={() => void saveQr().then(() => setUpiSaid('Saved to your gallery.')).catch((e) => setUpiSaid(errorText(e)))}>
-                    Download QR
-                  </button>
-                )}
-                <button className="jv-reset" onClick={() => void navigator.clipboard.writeText(UPI).then(() => setUpiSaid(`Copied: ${UPI}`)).catch(() => setUpiSaid(UPI))}>
-                  Copy UPI ID
-                </button>
-              </article>
-              <article>
-                <small>Outside India · crypto</small>
-                <h3>USDT (ERC-20)</h3>
-                <img src="/support/usdt-erc20.png" alt="QR code for the USDT (ERC-20) address" />
-                <button className="jv-reset" onClick={() => void navigator.clipboard.writeText(USDT)}>
-                  Copy address
-                </button>
-              </article>
-            </div>
-            <p className="jv-support-foot">
-              Supporters join the{' '}
-              <a href={`https://${REPO}#hall-of-fame`} target="_blank" rel="noopener noreferrer">
-                Hall of fame ♥
-              </a>
-              . Built by one human, mostly at 3 AM; Ultron stays free either way.{' '}
-              <button className="jv-later" onClick={closeSupport}>
-                Maybe later
-              </button>
-            </p>
-          </section>
-        </div>
+        <SupportBill bill={support} onClose={closeSupport}>
+          <a className="jv-reset" href={`https://${REPO}`} target="_blank" rel="noopener noreferrer">
+            ⭐ Star on GitHub
+          </a>
+          <Instagram className="jv-reset" />
+          <a className="jv-later" href={`https://${REPO}#hall-of-fame`} target="_blank" rel="noopener noreferrer">
+            Supporters join the Hall of fame ♥
+          </a>
+        </SupportBill>
       )}
       {setup && <PhoneSetup step={setup} onStep={setSetup} link={phoneLink} onSave={savePhoneLink} onScan={() => (setVision(false), setScan(true))} onClose={closeSetup} />}
       {scan && (
@@ -2406,12 +2388,12 @@ export function UltronPage() {
           onLink={setPhoneLink}
           onSave={savePhoneLink}
           onScan={() => (setVision(false), setScan(true))}
-          onForget={() => (forgetPcKeys(), savePhoneLink({ ...phoneLink, address: '', key: '', standalone: true, paid: '' }))}
+          onForget={() => (forgetPcKeys(), savePhoneLink({ ...phoneLink, address: '', key: '', standalone: !onWebPhone(), paid: '' }))}
           adhd={adhd}
           onAdhd={toggleAdhd}
           supporter={supporter}
           onKey={addKey}
-          onSupport={() => (setShowSettings(false), setSupport(true))}
+          onSupport={() => (setShowSettings(false), openSupport())}
           updates={updates}
         />
       )}
@@ -2509,7 +2491,7 @@ export function UltronPage() {
               <Tip text="How Ultron sounds. Ultron is the deep metallic voice, browser is instant neural voices, Kokoro is local (~3 s per sentence, private).">
                 <select value={settings.engine} onChange={(e) => update({ engine: e.target.value as Settings['engine'] })}>
                   <option value="ultron">Ultron (deep, metallic)</option>
-                  <option value="browser">Instant (browser neural voices)</option>
+                  {HAS_BROWSER_VOICE && <option value="browser">Instant (browser neural voices)</option>}
                   <option value="kokoro">Kokoro (local, ~3 s per sentence)</option>
                 </select>
               </Tip>
@@ -2654,6 +2636,18 @@ export function UltronPage() {
                   )}
                 </p>
               )}
+              {pairing?.address && (
+                <details className="jv-hint jv-pair">
+                  <summary>iPhone, or no app: use the web app</summary>
+                  Scan this with the phone’s camera, or open the link on it. Tailscale must be on.
+                  <br />
+                  <LinkQr address={pairing.address} pairKey={pairing.key} web />
+                  <br />
+                  <code>{setupLink(pairing.address, pairing.key)}</code>
+                  <br />
+                  Then add the page to the Home Screen. An iPhone asks for the pairing key once more there. The web app gets no AI keys.
+                </details>
+              )}
               <button
                 className="jv-reset"
                 onClick={() => void fetch('/v1/ultron/phone', { method: 'DELETE', headers: authHeaders() }).then(() => setPairing(null))}
@@ -2692,13 +2686,25 @@ export function UltronPage() {
                 </>
               )}
             </fieldset>
+            <fieldset>
+              <legend>Credits</legend>
+              <p className="jv-hint">
+                Made by Nitish: <Instagram />
+              </p>
+              <p className="jv-hint">
+                Built on OpenJarvis and other open projects:{' '}
+                <a href={`https://${REPO}#credits-openjarvis`} target="_blank" rel="noopener noreferrer">
+                  see them all
+                </a>
+              </p>
+            </fieldset>
             <button className="jv-reset" onClick={() => (setShowSettings(false), setTour(0))}>
               Replay the setup tour
             </button>
             <button className="jv-reset" onClick={() => update(DEFAULTS)}>
               Reset to defaults
             </button>
-            <button className="jv-reset" onClick={() => (setShowSettings(false), setSupport(true))}>
+            <button className="jv-reset" onClick={() => (setShowSettings(false), openSupport())}>
               Support Ultron ♥
             </button>
           </aside>
@@ -2709,6 +2715,23 @@ export function UltronPage() {
     </div>
   );
 }
+
+/** The maker's Instagram. On the phone Android opens it: in the Instagram app, or else the browser. */
+const Instagram = ({ className }: { className?: string }) => (
+  <a
+    className={className}
+    href={`https://www.instagram.com/${INSTAGRAM}`}
+    target="_blank"
+    rel="noopener noreferrer"
+    onClick={(e) => {
+      if (!onNativePhone()) return;
+      e.preventDefault();
+      void openKeyPage('instagram').catch(() => undefined);
+    }}
+  >
+    @{INSTAGRAM} on Instagram
+  </a>
+);
 
 /** A labelled glowing bar; `spark` draws a history line in it, `mini` is the folded chip. */
 /** What the brain is, said the way the user configured it: a model name when the PC
@@ -2806,25 +2829,22 @@ const CSS = `
 .jv-deps .ok{color:var(--acc)}
 .jv-deps .off{color:var(--muted);opacity:.8}
 .jv-deps .bad{color:#ff6b5e}
-.jv-support{width:min(860px,calc(100% - 32px));max-height:calc(100% - 32px);overflow-y:auto;gap:10px;padding:18px 24px;color:var(--text);text-align:center}
-.jv-support-top{display:flex;justify-content:space-between;align-items:center;text-align:left}.jv-support-top small{letter-spacing:.18em;color:var(--acc);font:600 11px "Cascadia Mono",Consolas,monospace}
-
-
-.jv-support h2{margin:4px 0 0;letter-spacing:.14em;text-transform:uppercase;color:var(--acc)}
-.jv-support-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:6px}
-.jv-support-cards article{display:flex;flex-direction:column;align-items:center;gap:6px;padding:14px;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
-.jv-support-cards small{align-self:flex-start;color:var(--acc);font:600 10px "Cascadia Mono",Consolas,monospace;letter-spacing:.12em;text-transform:uppercase}
-.jv-support-cards h3{margin:0;font-size:15px}.jv-support-cards p{margin:0;font-size:12px;color:var(--muted)}
-.jv-support-cards img{width:120px;height:120px;border-radius:6px}.jv-support-cards code{word-break:break-all;font-size:10px;opacity:.85}
-.jv-support-foot{margin:4px 0 0;font-size:11px;color:var(--muted)}
-.jv-wrapped{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.jv-wrapped div{border:1px solid var(--line);border-radius:12px;padding:12px;opacity:0;transform:translateY(12px);animation:jv-rise .6s forwards}
-.jv-wrapped div:nth-child(2){animation-delay:.3s}.jv-wrapped div:nth-child(3){animation-delay:.6s}
-.jv-wrapped big{display:block;font:800 32px/1.1 "Segoe UI",sans-serif;background:linear-gradient(90deg,var(--acc),color-mix(in srgb,var(--acc) 55%,#fff));-webkit-background-clip:text;background-clip:text;color:transparent}.jv-wrapped small{color:var(--muted);font-size:12px}
-@keyframes jv-rise{to{opacity:1;transform:none}}
-.jv-support .jv-punch{margin:6px 0 2px;font:600 19px/1.4 "Segoe UI",system-ui,sans-serif;letter-spacing:.01em;text-transform:none;color:var(--text)}
-.jv-cuppa{display:inline-block;min-width:3.4em;color:color-mix(in srgb,var(--acc) 55%,#fff);animation:jv-rise .3s forwards;opacity:0;transform:translateY(6px)}
-.jv-support-foot a{color:color-mix(in srgb,var(--acc) 55%,#fff)}.jv-later{background:none;border:none;color:var(--muted);text-decoration:underline dotted;cursor:pointer;font:inherit}
-.jv-support-cards .jv-reset{height:auto;padding:8px 16px;white-space:nowrap;text-decoration:none;font-size:13px;margin-top:auto}
+.jv-panel.jv-bill{position:relative;display:grid;grid-template-columns:minmax(0,340px) minmax(0,1fr);gap:40px;align-items:center;width:min(900px,calc(100% - 32px));max-height:calc(100% - 32px);overflow-y:auto;padding:36px 40px;color:var(--text)}
+.jv-panel.jv-bill::after{bottom:0;right:0}.jv-bill-x{position:absolute;top:12px;right:12px;z-index:1}
+.jv-receipt{--z:7px;background:#f7f1e6;color:#241c19;font:13px/1.6 "Cascadia Mono",Consolas,monospace;padding:24px 24px 32px;transform:rotate(-2deg);-webkit-mask:conic-gradient(from -45deg at bottom,#0000,#000 1deg 89deg,#0000 90deg) 50%/calc(2*var(--z)) 100%;mask:conic-gradient(from -45deg at bottom,#0000,#000 1deg 89deg,#0000 90deg) 50%/calc(2*var(--z)) 100%}
+.jv-receipt b{display:block;text-align:center;font-size:22px;letter-spacing:.24em;margin-right:-.24em}.jv-receipt p{margin:0;text-align:center}
+.jv-receipt dl{margin:12px 0 0;padding-top:12px;border-top:2px dashed #b5a798}.jv-receipt dl div{display:flex;justify-content:space-between;gap:12px}.jv-receipt dd{margin:0}
+.jv-receipt .jv-owe{font-size:24px;font-weight:700;margin-bottom:6px}
+.jv-bill-ask{display:flex;flex-direction:column;gap:14px;min-width:0}.jv-bill .jv-bill-ask h2{margin:0;font:650 32px/1.15 "Segoe UI",system-ui,sans-serif;letter-spacing:-.02em;text-transform:none;color:var(--text);text-wrap:balance}
+.jv-bill-ask p{margin:0;font-size:15px;color:color-mix(in srgb,var(--text) 80%,transparent);overflow-wrap:anywhere}.jv-bill-ask img{width:150px;height:150px;flex:none;border-radius:10px}
+.jv-tips{display:flex;gap:10px}.jv-tips button{flex:1;min-width:0;padding:10px 4px;border:1.5px solid var(--line);border-radius:12px;background:none;color:var(--text);font:650 19px "Segoe UI",system-ui,sans-serif;cursor:pointer}
+.jv-tips small{display:block;font-weight:400;font-size:12px;color:color-mix(in srgb,var(--text) 75%,transparent)}.jv-tips button:first-child small{height:17px;line-height:17px}.jv-tips [aria-pressed=true]{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 22%,transparent)}
+.jv-bill-free{display:flex;flex-wrap:wrap;gap:10px;align-items:center}.jv-bill .jv-reset{display:inline-flex;align-items:center;justify-content:center;padding:0 16px;font-size:13px;text-decoration:none;color:var(--text)}
+.jv-pay{display:flex;gap:18px;align-items:center}.jv-pay>div{display:flex;flex-direction:column;align-items:flex-start;gap:10px;min-width:0}
+.jv-bill-free{padding-top:14px;border-top:1px solid var(--line)}
+.jv-hint a{color:color-mix(in srgb,var(--acc) 55%,#fff)}.jv-later{align-self:flex-start;padding:0;background:none;border:none;color:var(--muted);text-decoration:underline dotted;cursor:pointer;font:inherit;font-size:13px}
+@media(max-width:720px){.jv-panel.jv-bill{grid-template-columns:minmax(0,1fr);gap:12px;padding:16px 18px}.jv-receipt{width:calc(100% - 56px);padding:12px 16px 20px;font-size:11px;line-height:1.4}.jv-receipt b{font-size:16px}.jv-receipt dl{margin-top:6px;padding-top:6px}.jv-receipt .jv-owe{font-size:18px;margin:6px 0 0}.jv-receipt .jv-owe+p{display:none}.jv-bill-ask{gap:10px}.jv-bill .jv-bill-ask h2{font-size:21px}.jv-bill-ask p{font-size:13.5px}.jv-tips{gap:6px}.jv-tips button{padding:7px 2px;font-size:17px}.jv-pay{gap:12px}.jv-pay>div{gap:7px}.jv-bill-ask img{width:116px;height:116px}.jv-bill-free{gap:8px;padding-top:10px}.jv-bill .jv-bill-free .jv-reset{padding:0 11px;font-size:12px}}
+.jv-panel.jv-bill-footed{display:block}.jv-bill-footed .jv-bill-ask{margin-top:12px}.jv-bill-foot{position:sticky;bottom:-16px;margin:12px -18px -16px;padding:10px 18px 14px;background:linear-gradient(#0000,#170808 22%)}.jv-bill-foot .ph-start{width:100%;margin:0}
 .jv-pair code{user-select:all;word-break:break-all;color:var(--acc)}
 .jv-splash{position:fixed;inset:0;z-index:30;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;background:var(--bg);pointer-events:none;animation:jv-splash 2.6s ease forwards}
 .jv-splash .jv-brand{font-size:34px}
