@@ -271,7 +271,7 @@ jobs:
           cp /tmp/$M/decoder-$E.onnx $APP/src/main/assets/kws/decoder.onnx
           cp /tmp/$M/joiner-$E.int8.onnx $APP/src/main/assets/kws/joiner.onnx
           cp /tmp/$M/tokens.txt $APP/src/main/assets/kws/
-          printf '%s\n' '▁ UL T RO N :4.0 #0.02 @ULTRON' '▁ UL T RA N :4.0 #0.02 @ULTRON' > $APP/src/main/assets/kws/keywords.txt
+          printf '%s\n' '▁A H ▁DR A W N :5.0 #0.02 @ULTRON' '▁ UL T RO N :5.0 #0.02 @ULTRON' > $APP/src/main/assets/kws/keywords.txt
       - name: Web interface
         working-directory: frontend
         run: |
