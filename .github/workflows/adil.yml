@@ -257,6 +257,151 @@ jobs:
           sub(p,"if (isQuestion) await playBrowser(said, runId);","if (isQuestion || failed(said)) await playBrowser(said, runId);")
           sub(p,"      let said = raw.trim();\n","      let said = raw.trim();\n      if (!settingsRef.current.wakeWord) said = said.replace(/^ultron[,.]?\\s*/i, '');\n")
           sub(J+'PilotRules.kt',"\nTo play a song or video:","\nIf you can't finish, the done summary must start with \"I couldn't\".\nTo play a song or video:")
+
+          # Gemini Live: one tap, follow-up commands, actions done through the app and Pilot.
+          sub('android/src-tauri/tauri.conf.json',"connect-src 'self' ipc: http://ipc.localhost https:;","connect-src 'self' ipc: http://ipc.localhost https: wss://generativelanguage.googleapis.com;")
+          sub(v,'class ListenArgs {\n','class ListenArgs {\n    var hold: Int = 0\n')
+          sub(v,"            pending = invoke\n            EarService.report",'''            if (args.hold != 0) { // keeps the mic allowed while Live runs behind other apps
+                          EarService.onWake = null
+                          val ears = Intent(activity, EarService::class.java)
+                          if (args.hold == 2) activity.stopService(ears)
+                          else if (android.os.Build.VERSION.SDK_INT >= 26) activity.startForegroundService(ears) else activity.startService(ears)
+                          invoke.resolve(app.tauri.plugin.JSObject())
+                          return@runOnUiThread
+                      }
+                      pending = invoke
+                      EarService.report''')
+          open('frontend/src/lib/live.ts','w').write(r'''// A Gemini Live voice session. Gemini hears and decides; `run` does the action.
+          export type LiveRun = (name: string, args: Record<string, string>) => Promise<string>;
+          const URL = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=';
+          const fn = (name: string, description: string, p: string) => ({ name, description, parameters: { type: 'OBJECT', properties: { [p]: { type: 'STRING' } }, required: [p] } });
+          const FAILED = /couldn.t|could not|can.t|cannot|fail|error|not |turn on|needs|switched off/i;
+
+          export async function startLive(key: string, status: (t: string) => void, run: LiveRun, ended: () => void): Promise<() => void> {
+            const mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+            const input = new AudioContext({ sampleRate: 16000 });
+            const out = new AudioContext();
+            const done = new Map<string, number>();
+            let at = 0, quiet = false, heard = '', repeats = 0, over = false;
+            const ws = new WebSocket(URL + encodeURIComponent(key));
+            const stop = (why = '') => {
+              if (over) return;
+              over = true;
+              mic.getTracks().forEach((t) => t.stop());
+              void input.close(); void out.close(); ws.close();
+              status(why);
+              ended();
+            };
+            const send = (m: unknown) => { if (ws.readyState === 1) ws.send(JSON.stringify(m)); };
+            const play = (data: string) => {
+              const r = atob(data), f = new Float32Array(r.length / 2);
+              for (let i = 0; i < f.length; i++) { const v = r.charCodeAt(2 * i) | (r.charCodeAt(2 * i + 1) << 8); f[i] = (v > 32767 ? v - 65536 : v) / 32768; }
+              const b = out.createBuffer(1, f.length, 24000);
+              b.getChannelData(0).set(f);
+              const s = out.createBufferSource();
+              s.buffer = b; s.connect(out.destination);
+              at = Math.max(at, out.currentTime); s.start(at); at += b.duration;
+            };
+            const listen = () => {
+              const src = input.createMediaStreamSource(mic), node = input.createScriptProcessor(2048, 1, 1);
+              node.onaudioprocess = (e) => {
+                const i = e.inputBuffer.getChannelData(0), p = new Int16Array(i.length);
+                for (let k = 0; k < i.length; k++) p[k] = Math.max(-1, Math.min(1, i[k])) * 32767;
+                let s = '';
+                new Uint8Array(p.buffer).forEach((c) => { s += String.fromCharCode(c); });
+                send({ realtimeInput: { audio: { data: btoa(s), mimeType: 'audio/pcm;rate=16000' } } });
+              };
+              src.connect(node); node.connect(input.destination);
+            };
+            ws.onopen = () => send({ setup: {
+              model: 'models/gemini-4-live',
+              generationConfig: { responseModalities: ['AUDIO'] },
+              inputAudioTranscription: {},
+              systemInstruction: { parts: [{ text: 'You are Ultron, a calm, dry, slightly villainous assistant. Reply in the language the user speaks, including casual Hinglish. For a phone action call a function exactly once per request. When its result arrives the request is finished: never call it again; answer "ok". If the result says it failed, say so in one short sentence. If the user says stop or bas, call end_session.' }] },
+              tools: [{ functionDeclarations: [
+                fn('open_app', 'Only open an app', 'app'),
+                fn('phone_task', 'Anything else on the phone: search, play, call, message, close an app, go back or home. Give the full request in English.', 'task'),
+                fn('end_session', 'The user wants to stop talking', 'reason'),
+              ] }],
+            } });
+            ws.onmessage = async (e) => {
+              const m = JSON.parse(typeof e.data === 'string' ? e.data : await (e.data as Blob).text());
+              if (over) return;
+              if (m.setupComplete) { status('Live: speak now'); listen(); }
+              const c = m.serverContent;
+              if (c) {
+                if (c.inputTranscription) heard += c.inputTranscription.text ?? '';
+                if (c.interrupted) at = 0;
+                for (const p of c.modelTurn?.parts ?? []) if (p.inlineData && !quiet) play(p.inlineData.data);
+                if (c.turnComplete) { if (heard) status('Heard: ' + heard); heard = ''; quiet = false; }
+              }
+              for (const f of m.toolCall?.functionCalls ?? []) {
+                if (f.name === 'end_session') { stop('Live stopped'); return; }
+                quiet = true;
+                const id = f.name + JSON.stringify(f.args);
+                const again = Date.now() - (done.get(id) ?? 0) < 8000;
+                done.set(id, Date.now());
+                repeats = again ? repeats + 1 : 0;
+                if (repeats >= 3) { stop('Stopped: a command kept repeating'); return; }
+                void (again ? Promise.resolve('Already done. Wait for the user.') : run(f.name, f.args))
+                  .catch((err) => 'Failed: ' + String(err))
+                  .then((result) => {
+                    if (FAILED.test(result)) quiet = false;
+                    send({ toolResponse: { functionResponses: [{ id: f.id, name: f.name, response: { result } }] } });
+                  });
+              }
+            };
+            ws.onclose = (e) => stop(`Live closed: ${e.code} ${e.reason}`);
+            return () => stop('Live stopped');
+          }
+          ''')
+          u='frontend/src/pages/UltronPage.tsx'
+          sub(u,"import { parseCommand, runCommand } from '../lib/commands';\n","import { parseCommand, runCommand } from '../lib/commands';\nimport { startLive } from '../lib/live';\nimport { invoke as nativeInvoke } from '@tauri-apps/api/core';\n")
+          sub(u,"  const tapRef = useRef(false);\n",'''  const tapRef = useRef(false);
+            const liveRef = useRef<(() => void) | null>(null);
+            const [live, setLive] = useState({ on: false, text: '' });
+            const toggleLive = async () => {
+              if (liveRef.current) { liveRef.current(); return; }
+              const key = loadLink().google;
+              if (!key) { setLive({ on: false, text: 'Add your Gemini key in AI keys first' }); return; }
+              update({ wakeWord: false });
+              phoneEarsRef.current = false;
+              stopNative();
+              resume();
+              let task = new AbortController();
+              const hold = (n: number) => nativeInvoke('plugin:ultronvoice|listen', { lang: 'en-IN', hold: n }).catch(() => {});
+              const ended = () => { liveRef.current = null; task.abort(); setLive((l) => ({ ...l, on: false })); void hold(2); };
+              setLive({ on: true, text: 'Connecting…' });
+              try {
+                await hold(1);
+                liveRef.current = await startLive(key, (text) => setLive((l) => ({ ...l, text })), async (name, args) => {
+                  task.abort();
+                  task = new AbortController();
+                  if (name === 'open_app') {
+                    const command = parseCommand(`open ${args.app}`, false);
+                    const did = command && (await runCommand(command));
+                    if (did) return did;
+                  }
+                  return fly(args.task ?? `open ${args.app}`, loadLink(), task.signal);
+                }, ended);
+              } catch (e) {
+                ended();
+                setLive({ on: false, text: `Live couldn't start: ${String(e)}` });
+              }
+            };
+          ''')
+          s=open(u).read()
+          a=s.index("          hands={onNativePhone() && ("); b=s.index("          )}\n",a)+len("          )}\n")
+          s=s[:a]+'''          hands={onNativePhone() && (
+                      <div style={{ position: 'relative', zIndex: 20, textAlign: 'center', flexShrink: 0, color: '#ffd9e0' }}>
+                        <button type="button" onClick={() => void toggleLive()} style={{ padding: '10px 22px', border: '1px solid #ff3b4e', borderRadius: 22, background: live.on ? '#8f0a22' : 'transparent', color: 'inherit', fontSize: 15 }}>
+                          {live.on ? 'Stop Live' : 'Start Live'}
+                        </button>
+                        <div style={{ fontSize: 13, minHeight: 18, marginTop: 4, padding: '0 16px' }}>{live.text}</div>
+                      </div>
+                    )}
+          '''+s[b:]
+          open(u,'w').write(s)
           PY
       - name: Wake word detector
         run: |
