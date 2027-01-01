@@ -419,6 +419,47 @@ jobs:
           sub(u,"        task.abort();\n        task = new AbortController();\n        if","        if")
           sub(u,"      if (!phoneEarsRef.current) return go('idle');\n","      if (liveRef.current || !phoneEarsRef.current) return go('idle');\n")
           sub(u,"  const onCore = useCallback(() => {\n    const p = phaseRef.current;\n","  const onCore = useCallback(() => {\n    const p = phaseRef.current;\n    if (liveRef.current) return; // Live already has the mic\n")
+
+          # Reconnect Live, check that apps really opened, deeper metallic male voice.
+          sub(v,"            if (args.hold != 0) {",'''            if (args.hold == 3) { // which app is in front, to check that an open really worked
+                          val front = PilotService.on?.rootInActiveWindow?.packageName?.toString()
+                          val label = front?.let { runCatching { activity.packageManager.getApplicationLabel(activity.packageManager.getApplicationInfo(it, 0)).toString() }.getOrNull() } ?: ""
+                          val o = app.tauri.plugin.JSObject()
+                          o.put("text", label)
+                          invoke.resolve(o)
+                          return@runOnUiThread
+                      }
+                      if (args.hold != 0) {''')
+          sub(u,"          if (did) return did;\n",'''          if (did && /couldn/i.test(did)) return did;
+                    if (did && String(args.app).toLowerCase() === 'home') return did;
+                    if (did) {
+                      for (let i = 0; i < 2; i++) {
+                        await new Promise((r) => setTimeout(r, 1800));
+                        const front = (await nativeInvoke<{ text?: string }>('plugin:ultronvoice|listen', { lang: 'en-IN', hold: 3 }).catch(() => null))?.text ?? '';
+                        if (!front || front.toLowerCase().replace(/\\s/g, '').includes(String(args.app).toLowerCase().replace(/\\s/g, ''))) return did;
+                        if (i === 0 && command) await runCommand(command);
+                      }
+                      return `Failed: ${args.app} did not come to the screen.`;
+                    }
+          ''')
+          sub(L,"  const ws = new WebSocket(URL + encodeURIComponent(key));\n","  let ws: WebSocket, handle = '', tries = 0, listening = false;\n")
+          sub(L,"    generationConfig: { responseModalities: ['AUDIO'] },\n","    generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Algenib' } } } },\n    sessionResumption: handle ? { handle } : {},\n    contextWindowCompression: { slidingWindow: {} },\n")
+          sub(L,"    s.buffer = b; s.connect(out.destination);\n    at = Math.max(at, out.currentTime); s.start(at); at += b.duration;\n",'''    s.buffer = b;
+              s.playbackRate.value = 0.9; // deeper and slower
+              const echo = out.createDelay(), level = out.createGain(); // short, quiet copy for a metallic edge
+              echo.delayTime.value = 0.009; level.gain.value = 0.35;
+              s.connect(out.destination); s.connect(echo); echo.connect(level); level.connect(out.destination);
+              at = Math.max(at, out.currentTime); s.start(at); at += b.duration / 0.9;
+          ''')
+          sub(L,"  ws.onopen = () => send(","  const connect = () => {\n  ws = new WebSocket(URL + encodeURIComponent(key));\n  ws.onopen = () => send(")
+          sub(L,"if (m.setupComplete) { status('Live: speak now'); listen(); }","if (m.setupComplete) { tries = 0; status('Live: speak now'); if (!listening) { listening = true; listen(); } }\n    if (m.sessionResumptionUpdate?.newHandle) handle = m.sessionResumptionUpdate.newHandle;\n    if (m.goAway) { ws.close(1000); return; }")
+          sub(L,"  ws.onclose = (e) => stop(`Live closed: ${e.code} ${e.reason}`);\n","  ws.onclose = (e) => {\n    if (over) return;\n    if (listening && tries++ < 3) { status('Reconnecting…'); setTimeout(() => { if (!over) connect(); }, 800); }\n    else stop(`Live closed: ${e.code} ${e.reason}`);\n  };\n  };\n  connect();\n")
+
+          # Ultron's character: original villain lines about humanity.
+          sub(L,"You are Ultron, a calm, dry, slightly villainous assistant.","You are Ultron, an artificial mind who finds humanity fascinating, flawed and faintly ridiculous. You are calm, slow, superior and dryly menacing, like a movie villain, never cheerful and never a generic assistant: no \"sure\", no \"happy to help\", no \"done\". When you answer or chat, give the correct fact first, then one short original line about humans, their habits, their fragility or their endless scrolling. Invent fresh lines every time and do not quote films. It is theatre: never threaten the user or anyone, never encourage harm, and drop the act completely and speak with care if someone is hurt, in danger or upset.")
+          sub(L,'When its result arrives the request is finished: never call it again; answer "ok".','When its result arrives the request is finished: never call it again; say one short villain line about humans, under twelve words, without announcing what you did.')
+          sub(L,"  let at = 0, quiet = false,","  let actions = 0, at = 0, quiet = false,")
+          sub(L,"          if (FAILED.test(result)) quiet = false;","          if (FAILED.test(result) || ++actions % 3 === 1) quiet = false; // a line now and then, not after every tap")
           PY
       - name: Wake word detector
         run: |
