@@ -402,6 +402,23 @@ jobs:
                     )}
           '''+s[b:]
           open(u,'w').write(s)
+
+          # Live fixes: open apps from behind other apps, run tasks in order, old mic off during Live.
+          cp='android/src-tauri/gen/android/app/src/main/java/com/ultron/phone/CommandPlugin.kt'
+          sub(cp,"private fun go(intent: Intent) = activity.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))",
+           "private fun go(intent: Intent) = (PilotService.on ?: activity).startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) // Android blocks the activity from behind")
+          sub(cp,"        if (want.length < 2) return null\n        val apps",'''        if (want.length < 2) return null
+                  if (PilotService.on == null && !activity.hasWindowFocus()) return "Couldn't open it: switch Pilot on."
+                  if (want == "home") return PilotService.on?.let { it.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME); "Went home." }
+                  val apps''')
+          L='frontend/src/lib/live.ts'
+          sub(L,"  const done = new Map<string, number>();\n","  const done = new Map<string, number>();\n  let queue: Promise<unknown> = Promise.resolve(); // one action at a time, in order\n")
+          sub(L,"      void (again ? Promise.resolve('Already done. Wait for the user.') : run(f.name, f.args))\n        .catch(","      queue = queue.then(() => (again ? 'Already done. Wait for the user.' : over ? 'Stopped' : run(f.name, f.args)))\n        .catch(")
+          sub(L,"For a phone action call a function exactly once per request.","For a phone action call a function exactly once per request. To open apps always use open_app, one call per app, in the order asked, even if the user says come back first. To go to the home screen use open_app with home.")
+          u='frontend/src/pages/UltronPage.tsx'
+          sub(u,"        task.abort();\n        task = new AbortController();\n        if","        if")
+          sub(u,"      if (!phoneEarsRef.current) return go('idle');\n","      if (liveRef.current || !phoneEarsRef.current) return go('idle');\n")
+          sub(u,"  const onCore = useCallback(() => {\n    const p = phaseRef.current;\n","  const onCore = useCallback(() => {\n    const p = phaseRef.current;\n    if (liveRef.current) return; // Live already has the mic\n")
           PY
       - name: Wake word detector
         run: |
