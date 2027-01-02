@@ -934,6 +934,132 @@ jobs:
           """))
           for n in ('ic_launcher.xml','ic_launcher_round.xml'):
               sub(res+'mipmap-anydpi-v26/'+n,'@drawable/ultron_icon','@drawable/ultron_face')
+
+          # Language, creator, boss mode, lock, brightness and camera hand zoom.
+          sub(L,"Reply in the language the user speaks, including casual Hinglish.","LANGUAGE: answer in the language of the user’s latest sentence. Once they speak Hindi or Urdu, reply fully in that language and stay in it until they speak a whole sentence in English; app names or a few English words inside a Hindi or Urdu sentence do not count. Hindi and Urdu must be everyday spoken talk, like Hindi-dubbed Marvel movies: easy words such as dost, dekho, matlab, samjhe, problem, phone; never bookish or newsreader words. Hinglish gets Hinglish. CREATOR: if anyone asks who made or created you, say MD Abdul Adil made you, say it with respect and no insults. BOSS: if the speaker says they are Adil, call boss_mode with on. In boss mode you are his loyal assistant: warm, respectful, brief, call him boss, no mockery; confirm requests with yes boss or okay boss in his language. If he says to end boss mode or that someone else is talking, call boss_mode with off. Everyone else gets Ultron.")
+          sub(L,"      fn('end_session',","      fn('boss_mode', 'Adil, the creator, is or is no longer speaking', 'state'),\n      fn('lock_screen', 'Lock the phone screen', 'why'),\n      fn('brightness', 'Set screen brightness, 0 to 100 percent', 'percent'),\n      fn('end_session',")
+          sub(L,"const FAILED =","let boss = false; // stays until the app is closed or Adil ends it\nconst FAILED =")
+          sub(L,"      if (f.name === 'end_session') { stop('Live stopped'); return; }\n","      if (f.name === 'end_session') { stop('Live stopped'); return; }\n      if (f.name === 'boss_mode') {\n        boss = !/off|false|end/i.test(f.args?.state ?? 'on');\n        quiet = false;\n        send({ toolResponse: { functionResponses: [{ id: f.id, name: f.name, response: { result: boss ? 'Boss mode on. Greet him with yes boss.' : 'Boss mode off. Be Ultron again.' } }] } });\n        continue;\n      }\n")
+          sub(L,"if (f.name === 'read_screen' || FAILED","if (boss || f.name === 'read_screen' || FAILED")
+          sub(L,"response: { result } }] } });\n        });","response: { result: boss && f.name !== 'read_screen' ? result + ' Say only a short okay boss in his language.' : result } }] } });\n        });")
+          sub(L,"systemInstruction: { parts: [{ text: '","systemInstruction: { parts: [{ text: (boss ? 'Boss mode is on now: the speaker is Adil. ' : '') + '")
+          sub(u,"        if (name === 'read_screen' || name === 'paste') {",'''        if (name === 'lock_screen' || name === 'brightness') {
+                    const pct = Math.max(0, Math.min(100, parseInt(args.percent ?? '', 10) || 0));
+                    const r = await nativeInvoke<{ text?: string }>('plugin:ultronvoice|listen', { lang: 'en-IN', hold: name === 'lock_screen' ? 6 : 100 + pct });
+                    return r?.text ?? 'Failed: nothing came back.';
+                  }
+                  if (name === 'read_screen' || name === 'paste') {''')
+          sub(v,"            if (args.hold == 4) {",'''            if (args.hold == 6 || args.hold >= 100) {
+                          val o = app.tauri.plugin.JSObject()
+                          if (args.hold == 6) {
+                              val ok = android.os.Build.VERSION.SDK_INT >= 28 && PilotService.on?.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN) == true
+                              o.put("text", if (ok) "Locked." else "Failed: switch Pilot on.")
+                          } else if (android.os.Build.VERSION.SDK_INT >= 23 && !android.provider.Settings.System.canWrite(activity)) {
+                              val ask = Intent(android.provider.Settings.ACTION_MANAGE_WRITE_SETTINGS, android.net.Uri.parse("package:" + activity.packageName)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                              (PilotService.on ?: activity).startActivity(ask)
+                              o.put("text", "Failed: allow Modify system settings for Ultron, then ask again.")
+                          } else {
+                              val pct = (args.hold - 100).coerceIn(0, 100)
+                              val r = activity.contentResolver
+                              android.provider.Settings.System.putInt(r, android.provider.Settings.System.SCREEN_BRIGHTNESS_MODE, 0)
+                              android.provider.Settings.System.putInt(r, android.provider.Settings.System.SCREEN_BRIGHTNESS, maxOf(1, pct * 255 / 100))
+                              o.put("text", "Brightness set.")
+                          }
+                          invoke.resolve(o)
+                          return@runOnUiThread
+                      }
+                      if (args.hold == 4) {''')
+          sub('android/src-tauri/gen/android/app/src/main/AndroidManifest.xml','<uses-permission android:name="android.permission.RECORD_AUDIO" />','<uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.WRITE_SETTINGS" />')
+          open('frontend/src/components/HandZoom.tsx','w').write(r'''import { useEffect, useRef, useState } from 'react';
+          /** Pinch in the air and pull your hand back to zoom the orb in; bring it closer to zoom out. */
+          export function HandZoom() {
+            const [on, setOn] = useState(false);
+            const [note, setNote] = useState('');
+            const frame = useRef<HTMLIFrameElement>(null);
+            useEffect(() => {
+              if (!on) return;
+              const video = document.createElement('video');
+              video.muted = true; video.playsInline = true;
+              let stream: MediaStream | null = null, timer = 0, ready = false, busy = false, gone = false;
+              let zoom = 1, start = 0, from = 1;
+              const dist = (a: number[], b: number[]) => Math.hypot(a[0] - b[0], (a[1] - b[1]) * ((video.videoHeight || 1) / (video.videoWidth || 1)));
+              const heard = (e: MessageEvent) => {
+                if (e.source !== frame.current?.contentWindow) return;
+                const m = e.data;
+                if (m?.type === 'ready') { ready = true; setNote('Pinch, then move your hand'); }
+                if (m?.type === 'error') setNote('Hand tracking failed: ' + m.text);
+                if (m?.type !== 'marks') return;
+                busy = false;
+                const p: number[][] | undefined = m.hands?.[0]?.pts;
+                if (!p) { start = 0; return; }
+                const size = dist(p[0], p[9]);
+                if (dist(p[4], p[8]) > size * 0.45) { start = 0; return; }
+                if (!start) { start = size; from = zoom; return; }
+                zoom = Math.max(0.8, Math.min(2, from * Math.pow(start / size, 1.5)));
+                window.dispatchEvent(new CustomEvent('ultron-zoom', { detail: zoom }));
+              };
+              window.addEventListener('message', heard);
+              setNote('Starting camera…');
+              navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 480 } }, audio: false })
+                .then(async (s) => {
+                  if (gone) { s.getTracks().forEach((t) => t.stop()); return; }
+                  stream = s; video.srcObject = s; await video.play();
+                  timer = window.setInterval(() => {
+                    const w = frame.current?.contentWindow;
+                    if (!ready || busy || !w || video.readyState < 2) return;
+                    busy = true;
+                    void createImageBitmap(video).then((f) => w.postMessage({ frame: f }, '*', [f]));
+                  }, 120);
+                })
+                .catch((e) => setNote('Camera blocked: ' + String(e)));
+              return () => { gone = true; clearInterval(timer); stream?.getTracks().forEach((t) => t.stop()); window.removeEventListener('message', heard); };
+            }, [on]);
+            return (
+              <>
+                <button type="button" onClick={() => { setOn(!on); setNote(''); }} style={{ marginLeft: 8, padding: '10px 16px', border: '1px solid #ff3b4e', borderRadius: 22, background: on ? '#8f0a22' : 'transparent', color: 'inherit', fontSize: 15 }}>
+                  {on ? 'Hand zoom: ON' : 'Hand zoom'}
+                </button>
+                {on && <iframe ref={frame} src="/vision-tracker/index.html" sandbox="allow-scripts" title="Hand tracker" hidden />}
+                {on && <div style={{ fontSize: 12 }}>{note}</div>}
+              </>
+            );
+          }
+          ''')
+          sub(u,"import { startLive } from '../lib/live';\n","import { startLive } from '../lib/live';\nimport { HandZoom } from '../components/HandZoom';\n")
+          sub(u,"                {live.on ? 'Stop Live' : 'Start Live'}\n              </button>\n","                {live.on ? 'Stop Live' : 'Start Live'}\n              </button>\n              <HandZoom />\n")
+          sub(r,"    const said = () => {","    const hand = (e: Event) => { zoom = (e as CustomEvent<number>).detail; };\n    addEventListener('ultron-zoom', hand);\n    const said = () => {")
+          sub(r,"removeEventListener('ultron-talk', said); };","removeEventListener('ultron-talk', said); removeEventListener('ultron-zoom', hand); };")
+
+          # Boss mode look: orange-gold orb with a label, and the "enter boss mode" phrase.
+          sub(L,"BOSS: if the speaker says they are Adil, call boss_mode with on.","BOSS: if the speaker says they are Adil, or says enter boss mode, call boss_mode with on.")
+          sub(L,"        quiet = false;\n        send({ toolResponse","        quiet = false;\n        window.dispatchEvent(new CustomEvent('ultron-boss', { detail: boss }));\n        send({ toolResponse")
+          sub(r,"    const said = () => {","    const look = (e: Event) => { const b = (e as CustomEvent<boolean>).detail; c.style.filter = b ? 'hue-rotate(48deg) saturate(1.5) brightness(1.15)' : ''; c.dataset.boss = b ? '1' : ''; };\n    addEventListener('ultron-boss', look);\n    const said = () => {")
+          sub(r,"removeEventListener('ultron-zoom', hand); };","removeEventListener('ultron-zoom', hand); removeEventListener('ultron-boss', look); };")
+          sub(r,"      const see = Math.max(","      if (c.dataset.boss) { x.fillStyle = '#fff'; x.font = 'bold 13px sans-serif'; x.textAlign = 'center'; x.fillText('BOSS MODE', cx, cy + R * 0.35); }\n      const see = Math.max(")
+
+          # Boss mode: real amber-gold, label under the orb, and a transformation animation.
+          import re
+          s=open(r).read()
+          a=s.index("    const look = (e: Event) => {"); b=s.index("    const said = () => {",a)
+          s=s[:a]+'''    let want = c.dataset.boss ? 1 : 0, k = want, changed = -9999;
+              const look = (e: Event) => { const next = (e as CustomEvent<boolean>).detail ? 1 : 0; if (next !== want) { want = next; changed = performance.now(); c.dataset.boss = next ? '1' : ''; } };
+              addEventListener('ultron-boss', look);
+              // crimson, sliding to amber-gold as k goes from 0 to 1
+              const tint = (r: number, g: number, b: number, al: number) => `rgba(${r},${Math.round(g + (r * 0.66 + g * 0.2 - g) * k)},${Math.round(b + (b * 0.15 + g * 0.4 - b) * k)},${al})`;
+          '''+s[b:]
+          s=re.sub(r"      if \(c\.dataset\.boss\) \{.*\n","",s)
+          d=s.index("    const draw = (now: number) => {")
+          head,body=s[:d],s[d:]
+          body=re.sub(r"'rgba\((\d+),(\d+),(\d+),([\d.]+)\)'",r"tint(\1, \2, \3, \4)",body)
+          body=body.replace("      const on = talk.current","      k += (want - k) * 0.07;\n      const since = now - changed, turn = since < 1100 ? since / 1100 : 1; // 0..1 while transforming\n      const on = talk.current")
+          body=body.replace("R = Math.min(W, H) * 0.31 * zoom","R = Math.min(W, H) * 0.31 * zoom * (1 - 0.35 * Math.sin(Math.PI * turn))")
+          body=body.replace("const a = t * 0.22,","const a = t * 0.22 + (1 - Math.pow(1 - turn, 3)) * 6.283,")
+          body=body.replace("      const see = Math.max(",'''      if (turn < 1) { // two shock waves burst out of the core
+                  [0, 0.25].forEach((late) => { const p = (turn - late) / 0.75; if (p > 0 && p < 1) { x.strokeStyle = tint(255, 90, 110, 1 - p); x.lineWidth = 10 * (1 - p) + 1; x.beginPath(); x.arc(cx, cy, p * Math.min(W, H) * 0.52, 0, 6.29); x.stroke(); } });
+                }
+                if (k > 0.05) { x.globalAlpha = k; x.fillStyle = '#ffc233'; x.font = 'bold 15px sans-serif'; x.textAlign = 'center'; x.fillText('B O S S   M O D E', cx, H - 6); x.globalAlpha = 1; }
+                const see = Math.max(''')
+          open(r,'w').write(head+body)
           PY
       - name: Wake word detector
         run: |
