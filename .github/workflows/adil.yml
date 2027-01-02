@@ -1060,6 +1060,32 @@ jobs:
                 if (k > 0.05) { x.globalAlpha = k; x.fillStyle = '#ffc233'; x.font = 'bold 15px sans-serif'; x.textAlign = 'center'; x.fillText('B O S S   M O D E', cx, H - 6); x.globalAlpha = 1; }
                 const see = Math.max(''')
           open(r,'w').write(head+body)
+
+          # Hand tracking: the security rules blocked its library. Volume control for Live.
+          sub('android/src-tauri/tauri.conf.json',"script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net/npm/three@0.170.0/","script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net/npm/three@0.170.0/ https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.4.0/")
+          sub(L,"      fn('end_session',","      fn('volume', 'Change media volume: a number 0 to 100, or up, or down', 'level'),\n      fn('end_session',")
+          sub(u,"        if (name === 'lock_screen' || name === 'brightness') {",'''        if (name === 'volume') {
+                    const level = String(args.level ?? '').toLowerCase();
+                    const n = parseInt(level, 10);
+                    const hold = level.includes('down') ? 501 : level.includes('up') ? 502 : 300 + Math.max(0, Math.min(100, Number.isNaN(n) ? 50 : n));
+                    const r = await nativeInvoke<{ text?: string }>('plugin:ultronvoice|listen', { lang: 'en-IN', hold });
+                    return r?.text ?? 'Failed: nothing came back.';
+                  }
+                  if (name === 'lock_screen' || name === 'brightness') {''')
+          sub(v,"            if (args.hold == 6 || args.hold >= 100) {",'''            if (args.hold >= 300) { // media volume: 300-400 is a percent, 501 down, 502 up
+                          val am = activity.getSystemService(android.content.Context.AUDIO_SERVICE) as android.media.AudioManager
+                          val stream = android.media.AudioManager.STREAM_MUSIC
+                          val max = am.getStreamMaxVolume(stream)
+                          val step = maxOf(1, max / 5)
+                          val now = am.getStreamVolume(stream)
+                          val next = when (args.hold) { 501 -> now - step; 502 -> now + step; else -> Math.round((args.hold - 300) * max / 100f) }
+                          am.setStreamVolume(stream, next.coerceIn(0, max), android.media.AudioManager.FLAG_SHOW_UI)
+                          val o = app.tauri.plugin.JSObject()
+                          o.put("text", "Volume set.")
+                          invoke.resolve(o)
+                          return@runOnUiThread
+                      }
+                      if (args.hold == 6 || args.hold >= 100) {''')
           PY
       - name: Wake word detector
         run: |
